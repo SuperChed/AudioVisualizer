@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Multi-Channel Audio Visualizer</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/animejs/3.2.2/anime.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    font-family: system-ui, sans-serif;
+    background: #050507;
+    color: #eee;
+    margin: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1rem 1.5rem;
+    border-bottom: 1px solid #1a1a1d;
+    z-index: 2;
+  }
+  header h1 { font-size: 1.1rem; margin: 0; font-weight: 600; }
+  #status { font-size: 0.85rem; color: #888; }
+  #toggleMeters {
+    background: #1e1e22;
+    color: #eee;
+    border: 1px solid #333;
+    border-radius: 6px;
+    padding: 0.5rem 0.9rem;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  #toggleMeters:hover { background: #2a2a30; }
+
+  main {
+    flex: 1;
+    position: relative;
+    min-height: 0;
+  }
+  #viz {
+    position: absolute;
+    inset: 0;
+    display: block;
+  }
+  #legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 20px;
+    font-size: 0.78rem;
+    color: #999;
+    background: rgba(10, 10, 12, 0.85);
+    padding: 10px 16px;
+    border-top: 1px solid #1a1a1d;
+    z-index: 2;
+  }
+  #legend .row { display: flex; align-items: center; gap: 8px; }
+  #legend .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  #legend b { color: #ddd; }
+
+  footer {
+    border-top: 1px solid #1a1a1d;
+    padding: 1rem 1.5rem 1.5rem;
+    z-index: 2;
+  }
+  footer.hidden { display: none; }
+  footer h2 {
+    font-size: 0.8rem;
+    color: #888;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin: 0 0 0.75rem 0;
+  }
+  .meters { display: flex; gap: 20px; flex-wrap: wrap; }
+  .channel { width: 64px; text-align: center; }
+  .bar-bg {
+    height: 120px; width: 24px; margin: 0 auto;
+    background: #1a1a1a; border-radius: 4px; position: relative; overflow: hidden;
+  }
+  .bar-fill {
+    position: absolute; bottom: 0; width: 100%; height: 0%;
+    background: linear-gradient(to top, #22c55e 0%, #eab308 75%, #ef4444 95%);
+    transition: height 0.09s linear;
+  }
+  .db-label { font-size: 0.72rem; margin-top: 6px; font-variant-numeric: tabular-nums; color: #999; }
+  .ch-name { font-size: 0.72rem; color: #bbb; margin-top: 4px; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Multi-Channel Audio Visualizer</h1>
+    <div style="display:flex; align-items:center; gap:1rem;">
+      <div id="status">Connecting...</div>
+      <button id="toggleMeters">Hide Meters</button>
+    </div>
+  </header>
+
+  <main>
+    <canvas id="viz"></canvas>
+  </main>
+
+  <div id="legend">
+    <div class="row"><span class="dot" style="background:#ff5a5f;"></span><b>Drums</b> &rarr; shockwave bursts</div>
+    <div class="row"><span class="dot" style="background:#5b8cff;"></span><b>Bass</b> &rarr; core size &amp; glow</div>
+    <div class="row"><span class="dot" style="background:#5bffb0;"></span><b>Guitar</b> &rarr; rotation speed</div>
+    <div class="row"><span class="dot" style="background:#ffd15b;"></span><b>SaxKeys</b> &rarr; color hue</div>
+  </div>
+
+  <footer id="metersFooter">
+    <h2>Meters (testing)</h2>
+    <div class="meters" id="meters"></div>
+  </footer>
+
+  <script>
+    const ws = new WebSocket('ws://localhost:8080');
+    const statusEl = document.getElementById('status');
+    const metersContainer = document.getElementById('meters');
+    const toggleBtn = document.getElementById('toggleMeters');
+    const metersFooter = document.getElementById('metersFooter');
+    const canvas = document.getElementById('viz');
+    const ctx = canvas.getContext('2d');
+
+    const CHANNEL_LABELS = { 1: 'Drums', 2: 'Bass', 3: 'Guitar', 4: 'SaxKeys' };
+    const VISUAL_CHANNELS = [1, 2, 3, 4];
+
+    // Maps -60 dB (silence floor) to 0 dB (clipping) -> 0 to 1
+    function dbToLevel(db) {
+      const minDb = -60;
+      const clamped = Math.max(minDb, Math.min(0, db));
+      return (clamped - minDb) / Math.abs(minDb);
+    }
+
+    // --- Canvas sizing ---
+    function resizeCanvas() {
+      canvas.width = canvas.clientWidth * devicePixelRatio;
+      canvas.height = canvas.clientHeight * devicePixelRatio;
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // --- Smoothed levels, tweened by anime.js whenever a new WS message arrives ---
+    const levels = { drums: 0, bass: 0, guitar: 0, saxkeys: 0 };
+    const peaks = { drums: 0 };
+    const activeState = { drums: false };
+
+    function smoothTo(targetLevels) {
+      anime({
+        targets: levels,
+        drums: targetLevels.drums,
+        bass: targetLevels.bass,
+        guitar: targetLevels.guitar,
+        saxkeys: targetLevels.saxkeys,
+        duration: 110,
+        easing: 'easeOutQuad'
+      });
+    }
+
+    // --- Drum shockwave bursts ---
+    const bursts = [];
+    function spawnBurst() {
+      const burst = { radius: 0, opacity: 0.9 };
+      bursts.push(burst);
+      anime({
+        targets: burst,
+        radius: 420,
+        opacity: 0,
+        duration: 700,
+        easing: 'easeOutCubic',
+        complete: () => {
+          const idx = bursts.indexOf(burst);
+          if (idx !== -1) bursts.splice(idx, 1);
+        }
+      });
+    }
+
+    // --- Rendering ---
+    let rotation = 0;
+    const PARTICLE_COUNT = 48;
+
+    function render() {
+      const w = canvas.width, h = canvas.height;
+      const cx = w / 2, cy = h / 2;
+
+      // Fade-trail clear for a glowing, continuous-motion look
+      ctx.fillStyle = 'rgba(5, 5, 8, 0.22)';
+      ctx.fillRect(0, 0, w, h);
+
+      const hue = (levels.saxkeys * 280) % 360; // SaxKeys drives color hue
+      const scaleUnit = Math.min(w, h);
+
+      // Core orb -- size & glow driven by Bass
+      const coreRadius = scaleUnit * (0.05 + levels.bass * 0.09);
+      const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius * 3);
+      coreGrad.addColorStop(0, `hsla(${hue}, 90%, 70%, ${0.55 + levels.bass * 0.45})`);
+      coreGrad.addColorStop(1, 'hsla(0, 0%, 0%, 0)');
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreRadius * 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = `hsl(${hue}, 95%, ${78 + levels.bass * 15}%)`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Orbiting particle ring -- rotation speed driven by Guitar
+      rotation += 0.003 + levels.guitar * 0.05;
+      const orbitRadius = scaleUnit * 0.22;
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const angle = rotation + (i / PARTICLE_COUNT) * Math.PI * 2;
+        const wobble = Math.sin(angle * 3 + rotation * 2) * scaleUnit * 0.015 * (0.3 + levels.guitar);
+        const r = orbitRadius + wobble;
+        const px = cx + Math.cos(angle) * r;
+        const py = cy + Math.sin(angle) * r;
+        const particleHue = (hue + (i / PARTICLE_COUNT) * 60) % 360;
+        const size = scaleUnit * (0.004 + levels.guitar * 0.006);
+
+        ctx.beginPath();
+        ctx.fillStyle = `hsla(${particleHue}, 90%, 65%, 0.85)`;
+        ctx.shadowColor = `hsla(${particleHue}, 90%, 65%, 0.9)`;
+        ctx.shadowBlur = 12;
+        ctx.arc(px, py, size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+
+      // Drum shockwave bursts
+      for (const burst of bursts) {
+        ctx.beginPath();
+        ctx.strokeStyle = `hsla(${hue}, 100%, 85%, ${burst.opacity})`;
+        ctx.lineWidth = 3;
+        ctx.arc(cx, cy, burst.radius * (w / 900), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      requestAnimationFrame(render);
+    }
+    requestAnimationFrame(render);
+
+    // --- Meters footer (channels 1-4 only) ---
+    let built = false;
+    function buildMeters(channels) {
+      channels.forEach(ch => {
+        const n = ch.channel;
+        metersContainer.innerHTML += `
+          <div class="channel">
+            <div class="bar-bg">
+              <div class="bar-fill" id="fill-${n}"></div>
+            </div>
+            <div class="ch-name">${CHANNEL_LABELS[n]}</div>
+            <div class="db-label" id="label-${n}">-60.0 dB</div>
+          </div>
+        `;
+      });
+    }
+
+    function updateMeter(ch) {
+      const n = ch.channel;
+      const fill = document.getElementById(`fill-${n}`);
+      const label = document.getElementById(`label-${n}`);
+      fill.style.height = `${dbToLevel(ch.rmsDb) * 100}%`;
+      label.textContent = `${ch.rmsDb.toFixed(1)} dB`;
+    }
+
+    ws.onopen = () => statusEl.textContent = 'Connected';
+    ws.onclose = () => statusEl.textContent = 'Disconnected';
+
+    ws.onmessage = (event) => {
+      const { channels } = JSON.parse(event.data);
+      const used = channels.filter(ch => VISUAL_CHANNELS.includes(ch.channel));
+
+      if (!built) {
+        buildMeters(used);
+        built = true;
+      }
+
+      const byChannel = {};
+      used.forEach(ch => { byChannel[ch.channel] = ch; updateMeter(ch); });
+
+      smoothTo({
+        drums: dbToLevel(byChannel[1].rmsDb),
+        bass: dbToLevel(byChannel[2].rmsDb),
+        guitar: dbToLevel(byChannel[3].rmsDb),
+        saxkeys: dbToLevel(byChannel[4].rmsDb)
+      });
+
+      // Edge-triggered shockwave the moment Drums crosses above the noise floor
+      const drumPeak = dbToLevel(byChannel[1].peakDb);
+      const drumActive = drumPeak > 0.08;
+      if (drumActive && !activeState.drums) {
+        spawnBurst();
+      }
+      activeState.drums = drumActive;
+    };
+
+    let metersVisible = true;
+    toggleBtn.addEventListener('click', () => {
+      metersVisible = !metersVisible;
+      metersFooter.classList.toggle('hidden', !metersVisible);
+      toggleBtn.textContent = metersVisible ? 'Hide Meters' : 'Show Meters';
+    });
+  </script>
+</body>
+</html>

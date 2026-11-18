@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Multi-Channel Audio Meters</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #121212; color: #eee; padding: 2rem; }
+    .meters { display: flex; gap: 20px; margin-top: 1rem; }
+    .channel { width: 60px; text-align: center; }
+    .bar-bg {
+      height: 250px; width: 30px; margin: 0 auto;
+      background: #2a2a2a; border-radius: 4px; position: relative; overflow: hidden;
+    }
+    .bar-fill {
+      position: absolute; bottom: 0; width: 100%; height: 0%;
+      background: linear-gradient(to top, #22c55e 0%, #eab308 75%, #ef4444 95%);
+      transition: height 0.09s linear; /* Smooths the 100ms updates */
+    }
+    .db-label { font-size: 0.85rem; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <h2>Live Interface Levels</h2>
+  <div id="status">Connecting...</div>
+  <div class="meters" id="meters"></div>
+
+  <script>
+    const ws = new WebSocket('ws://localhost:8080');
+    const metersContainer = document.getElementById('meters');
+    const statusEl = document.getElementById('status');
+
+    // Maps -60 dB (silence floor) to 0 dB (clipping) -> 0% to 100%
+    function dbToPercent(db) {
+      const minDb = -60;
+      const clamped = Math.max(minDb, Math.min(0, db));
+      return ((clamped - minDb) / Math.abs(minDb)) * 100;
+    }
+
+    ws.onopen = () => statusEl.textContent = 'Connected';
+    ws.onclose = () => statusEl.textContent = 'Disconnected';
+
+    ws.onmessage = (event) => {
+      const { channels } = JSON.parse(event.data);
+
+      // Build meter DOM elements on first message
+      if (metersContainer.children.length === 0) {
+        channels.forEach(ch => {
+          metersContainer.innerHTML += `
+            <div class="channel">
+              <div class="bar-bg">
+                <div class="bar-fill" id="fill-${ch.channel}"></div>
+              </div>
+              <div>Ch ${ch.channel}</div>
+              <div class="db-label" id="label-${ch.channel}">-60.0 dB</div>
+            </div>
+          `;
+        });
+      }
+
+      // Update bar heights and text labels
+      channels.forEach(ch => {
+        const fill = document.getElementById(`fill-${ch.channel}`);
+        const label = document.getElementById(`label-${ch.channel}`);
+        fill.style.height = `${dbToPercent(ch.rmsDb)}%`;
+        label.textContent = `${ch.rmsDb.toFixed(1)} dB`;
+      });
+    };
+  </script>
+</body>
+</html>
