@@ -1,0 +1,70 @@
+{
+  "audio": {
+    "deviceId": 1,
+    "deviceName": "Jack Mic (Realtek(R) Audio)",
+    "channelCount": 2,
+    "sampleRate": 44100
+  },
+  "midi": {
+    "enabled": true,
+    "inputName": "LoopBe Internal MIDI"
+  },
+  "server": {
+    "port": 8080,
+    "broadcastIntervalMs": 100
+  },
+  "visualizer": {
+    "style": "orbit",
+    "levels": {
+      "floorDb": -60,
+      "burstThreshold": 0.5,
+      "smoothingMs": 110
+    },
+    "view": {
+      "fit": "stretch",
+      "scale": 1
+    },
+    "channels": [
+      { "channel": 1, "label": "Drums",   "drives": "burst", "color": "#ff5a5f" },
+      { "channel": 2, "label": "Bass",    "drives": "hue",  "color": "#5b8cff" },
+      { "channel": 3, "label": "Guitar",  "drives": "speed", "color": "#5bffb0" },
+      { "channel": 4, "label": "SaxKeys", "drives": "hue",   "color": "#ffd15b" }
+    ],
+    "midiMap": {
+      "noteBurst": true,
+      "notePitchDrives": "hue",
+      "cc": [
+        { "controller": 1, "label": "Mod wheel", "drives": "spread" }
+      ],
+      "pitchBendDrives": "speed"
+    },
+    "styles": {
+      "orbit": {
+        "background": "#050507", "trail": 0.22,
+        "hueBase": 0, "hueRange": 280, "saturation": 90, "lightness": 65,
+        "particleCount": 48, "ringRadius": 0.3, "ringSpreadGain": 0.12,
+        "coreRadius": 0.07, "coreGain": 0.11,
+        "particleSize": 0.006, "particleSizeGain": 0.008, "wobble": 0.02, "glow": 12,
+        "baseSpeed": 0.003, "speedGain": 0.05,
+        "burstMs": 700, "burstRadius": 1.0, "burstLineWidth": 3
+      },
+      "crystal": {
+        "background": "#05060f", "trail": 0.18,
+        "hueBase": 170, "hueRange": 200, "hueStep": 14, "saturation": 80, "lightness": 62,
+        "sides": 6, "layers": 6, "baseRadius": 0.12, "sizeGain": 0.34, "spreadTwist": 0.4,
+        "lineWidth": 2, "fillAlpha": 0.05, "glow": 10,
+        "baseSpeed": 0.002, "speedGain": 0.03,
+        "burstMs": 900, "burstRadius": 1.0, "burstLineWidth": 3
+      },
+      "waves": {
+        "background": "#04090c", "trail": 0.28,
+        "hueBase": 190, "hueRange": 160, "hueStep": 14, "saturation": 85, "lightness": 60,
+        "lines": 7, "baseAmplitude": 0.04, "amplitudeGain": 0.28, "frequency": 2.2,
+        "baseSpacing": 0.09, "spreadGain": 0.08,
+        "lineWidth": 2.5, "glow": 10,
+        "baseSpeed": 0.02, "speedGain": 0.15,
+        "burstMs": 800, "burstAmplitude": 0.25, "burstWidth": 0.06
+      }
+    }
+  }
+}

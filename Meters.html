@@ -25,7 +25,12 @@
   <div class="meters" id="meters"></div>
 
   <script>
-    const ws = new WebSocket('ws://localhost:8080');
+    // Same host and port as the page when served by the Node server; default port when opened from disk
+    const ws = new WebSocket(
+      location.protocol === 'http:' || location.protocol === 'https:'
+        ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
+        : 'ws://localhost:8080'
+    );
     const metersContainer = document.getElementById('meters');
     const statusEl = document.getElementById('status');
 
@@ -41,6 +46,7 @@
 
     ws.onmessage = (event) => {
       const { channels } = JSON.parse(event.data);
+      if (!channels) return; // ignore MIDI / status messages
 
       // Build meter DOM elements on first message
       if (metersContainer.children.length === 0) {
