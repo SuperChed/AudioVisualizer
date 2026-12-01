@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <title>Multi-Channel Audio Visualizer</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/animejs/3.2.2/anime.min.js"></script>
+<script src="node_modules/animejs/lib/anime.min.js"></script>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -26,8 +26,9 @@
     z-index: 2;
   }
   header h1 { font-size: 1.1rem; margin: 0; font-weight: 600; }
-  #status { font-size: 0.85rem; color: #888; }
-  #toggleMeters {
+  .header-right { display: flex; align-items: center; gap: 1rem; }
+  #status, #midiStatus { font-size: 0.85rem; color: #888; }
+  #toggleMeters, #styleSelect, #fitSelect, #fullscreenBtn {
     background: #1e1e22;
     color: #eee;
     border: 1px solid #333;
@@ -36,7 +37,7 @@
     font-size: 0.85rem;
     cursor: pointer;
   }
-  #toggleMeters:hover { background: #2a2a30; }
+  #toggleMeters:hover, #styleSelect:hover, #fitSelect:hover, #fullscreenBtn:hover { background: #2a2a30; }
 
   main {
     flex: 1;
@@ -46,8 +47,13 @@
   #viz {
     position: absolute;
     inset: 0;
+    width: 100%;   /* explicit CSS size: without it the canvas reports its own pixel size back as its layout size */
+    height: 100%;
     display: block;
   }
+  /* Clean mode: only the visuals. Toggled with H, or automatically in fullscreen */
+  body.clean header, body.clean #legend, body.clean footer { display: none; }
+  body.clean.idle, body.clean.idle #viz { cursor: none; }
   #legend {
     display: flex;
     flex-wrap: wrap;
@@ -95,9 +101,17 @@
 <body>
   <header>
     <h1>Multi-Channel Audio Visualizer</h1>
-    <div style="display:flex; align-items:center; gap:1rem;">
+    <div class="header-right">
       <div id="status">Connecting...</div>
+      <div id="midiStatus">MIDI: waiting for server...</div>
+      <select id="styleSelect" title="Visual style (this browser only)"></select>
+      <select id="fitSelect" title="How the visuals fit the screen (this browser only)">
+        <option value="stretch">Fit: stretch</option>
+        <option value="contain">Fit: contain</option>
+        <option value="cover">Fit: cover</option>
+      </select>
       <button id="toggleMeters">Hide Meters</button>
+      <button id="fullscreenBtn" title="Fullscreen with only the visuals (F). H hides or shows the controls">Fullscreen</button>
     </div>
   </header>
 
@@ -105,12 +119,7 @@
     <canvas id="viz"></canvas>
   </main>
 
-  <div id="legend">
-    <div class="row"><span class="dot" style="background:#ff5a5f;"></span><b>Drums</b> &rarr; shockwave bursts</div>
-    <div class="row"><span class="dot" style="background:#5b8cff;"></span><b>Bass</b> &rarr; core size &amp; glow</div>
-    <div class="row"><span class="dot" style="background:#5bffb0;"></span><b>Guitar</b> &rarr; rotation speed</div>
-    <div class="row"><span class="dot" style="background:#ffd15b;"></span><b>SaxKeys</b> &rarr; color hue</div>
-  </div>
+  <div id="legend"></div>
 
   <footer id="metersFooter">
     <h2>Meters (testing)</h2>
@@ -118,59 +127,155 @@
   </footer>
 
   <script>
-    const ws = new WebSocket('ws://localhost:8080');
+    // ===================================================================================
+    // Settings. Everything here can be overridden from the "visualizer" section of
+    // config.json (the server sends it on connect and again whenever config.json is saved).
+    //
+    // The visuals are driven by five abstract "drivers". Audio channels and MIDI messages are
+    // mapped to drivers in the config; each visual style decides how a driver looks.
+    //   burst  - one-shot pulse (a shockwave / ripple)
+    //   size   - how big / bright the main shape is
+    //   speed  - rotation or flow speed (-1..1; MIDI pitch bend can reverse it)
+    //   hue    - colour shift
+    //   spread - spacing / twist / wobble
+    // ===================================================================================
+    const DEFAULTS = {
+      style: 'orbit',
+      levels: { floorDb: -60, burstThreshold: 0.08, smoothingMs: 110 },
+      // fit: stretch = fill the whole screen (shapes stretch with it); contain = keep proportions, fit inside;
+      //      cover = keep proportions, fill the screen (long side wins, the short side gets cropped)
+      // scale: overall size multiplier
+      view: { fit: 'stretch', scale: 1 },
+      channels: [
+        { channel: 1, label: 'Drums',   drives: 'burst', color: '#ff5a5f' },
+        { channel: 2, label: 'Bass',    drives: 'size',  color: '#5b8cff' },
+        { channel: 3, label: 'Guitar',  drives: 'speed', color: '#5bffb0' },
+        { channel: 4, label: 'SaxKeys', drives: 'hue',   color: '#ffd15b' }
+      ],
+      midiMap: {
+        noteBurst: true,
+        notePitchDrives: 'hue',
+        cc: [{ controller: 1, label: 'Mod wheel', drives: 'spread' }],
+        pitchBendDrives: 'speed'
+      },
+      styles: {
+        orbit: {
+          background: '#050507', trail: 0.22,
+          hueBase: 0, hueRange: 280, saturation: 90, lightness: 65,
+          particleCount: 48, ringRadius: 0.30, ringSpreadGain: 0.12,
+          coreRadius: 0.07, coreGain: 0.11,
+          particleSize: 0.006, particleSizeGain: 0.008, wobble: 0.02, glow: 12,
+          baseSpeed: 0.003, speedGain: 0.05,
+          burstMs: 700, burstRadius: 1.0, burstLineWidth: 3
+        },
+        crystal: {
+          background: '#05060f', trail: 0.18,
+          hueBase: 170, hueRange: 200, hueStep: 14, saturation: 80, lightness: 62,
+          sides: 6, layers: 6, baseRadius: 0.12, sizeGain: 0.34, spreadTwist: 0.4,
+          lineWidth: 2, fillAlpha: 0.05, glow: 10,
+          baseSpeed: 0.002, speedGain: 0.03,
+          burstMs: 900, burstRadius: 1.0, burstLineWidth: 3
+        },
+        waves: {
+          background: '#04090c', trail: 0.28,
+          hueBase: 190, hueRange: 160, hueStep: 14, saturation: 85, lightness: 60,
+          lines: 7, baseAmplitude: 0.04, amplitudeGain: 0.28, frequency: 2.2,
+          baseSpacing: 0.09, spreadGain: 0.08,
+          lineWidth: 2.5, glow: 10,
+          baseSpeed: 0.02, speedGain: 0.15,
+          burstMs: 800, burstAmplitude: 0.25, burstWidth: 0.06
+        }
+      }
+    };
+
+    const DRIVER_TEXT = {
+      burst: 'shockwave / ripple',
+      size: 'size & glow',
+      speed: 'rotation / flow speed',
+      hue: 'colour',
+      spread: 'spread & wobble'
+    };
+
+    // ---------- helpers ----------
+    const TAU = Math.PI * 2;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+    // Objects merge key by key; arrays and plain values replace the default
+    function deepMerge(base, over) {
+      if (over === undefined) return base;
+      if (!isObj(base) || !isObj(over)) return over;
+      const out = { ...base };
+      for (const k of Object.keys(over)) out[k] = deepMerge(base[k], over[k]);
+      return out;
+    }
+    function hexToRgb(hex) {
+      const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+      const n = m ? parseInt(m[1], 16) : 0x050507;
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    const hsla = (h, s, l, a) => `hsla(${((h % 360) + 360) % 360}, ${s}%, ${l}%, ${a})`;
+
+    // ---------- DOM ----------
     const statusEl = document.getElementById('status');
+    const midiStatusEl = document.getElementById('midiStatus');
     const metersContainer = document.getElementById('meters');
+    const legendEl = document.getElementById('legend');
     const toggleBtn = document.getElementById('toggleMeters');
     const metersFooter = document.getElementById('metersFooter');
+    const styleSelect = document.getElementById('styleSelect');
+    const fitSelect = document.getElementById('fitSelect');
+    const fullscreenBtn = document.getElementById('fullscreenBtn');
     const canvas = document.getElementById('viz');
     const ctx = canvas.getContext('2d');
 
-    const CHANNEL_LABELS = { 1: 'Drums', 2: 'Bass', 3: 'Guitar', 4: 'SaxKeys' };
-    const VISUAL_CHANNELS = [1, 2, 3, 4];
-
-    // Maps -60 dB (silence floor) to 0 dB (clipping) -> 0 to 1
-    function dbToLevel(db) {
-      const minDb = -60;
-      const clamped = Math.max(minDb, Math.min(0, db));
-      return (clamped - minDb) / Math.abs(minDb);
-    }
-
-    // --- Canvas sizing ---
     function resizeCanvas() {
       canvas.width = canvas.clientWidth * devicePixelRatio;
       canvas.height = canvas.clientHeight * devicePixelRatio;
+      needsClear = true;
     }
-    window.addEventListener('resize', resizeCanvas);
-    resizeCanvas();
+    // Follow the layout, not just the window: hiding the meters or going fullscreen changes the canvas area
+    new ResizeObserver(resizeCanvas).observe(canvas.parentElement);
 
-    // --- Smoothed levels, tweened by anime.js whenever a new WS message arrives ---
-    const levels = { drums: 0, bass: 0, guitar: 0, saxkeys: 0 };
-    const peaks = { drums: 0 };
-    const activeState = { drums: false };
-
-    function smoothTo(targetLevels) {
-      anime({
-        targets: levels,
-        drums: targetLevels.drums,
-        bass: targetLevels.bass,
-        guitar: targetLevels.guitar,
-        saxkeys: targetLevels.saxkeys,
-        duration: 110,
-        easing: 'easeOutQuad'
-      });
-    }
-
-    // --- Drum shockwave bursts ---
+    // ---------- state ----------
+    let cfg = deepMerge(DEFAULTS, {});
+    const urlParams = new URLSearchParams(location.search);
+    let styleOverride = urlParams.get('style');  // set by the dropdown or ?style=...
+    let fitOverride = urlParams.get('fit');      // set by the dropdown or ?fit=stretch|contain|cover
+    let activeStyle = cfg.style;
+    let needsClear = true;
+    let phase = 0;                 // rotation / flow phase, advanced every frame
+    const audioLv = { size: 0, speed: 0, hue: 0, spread: 0 };  // smoothed levels from audio channels
+    const midiLv = { size: 0, speed: 0, hue: 0, spread: 0 };   // smoothed values from MIDI
+    const burstActive = {};        // per-channel edge detection for burst channels
     const bursts = [];
-    function spawnBurst() {
-      const burst = { radius: 0, opacity: 0.9 };
+
+    const styleParams = () => cfg.styles[activeStyle];
+
+    // Maps floorDb..0 dB (silence floor .. clipping) -> 0..1
+    function dbToLevel(db) {
+      const floor = cfg.levels.floorDb;
+      return (clamp(db, floor, 0) - floor) / Math.abs(floor);
+    }
+
+    function currentDrivers(p) {
+      const hueDeg = (p.hueBase || 0) + audioLv.hue * (p.hueRange || 0) + midiLv.hue * 360;
+      return {
+        size: clamp(audioLv.size + midiLv.size, 0, 1),
+        speed: clamp(audioLv.speed + midiLv.speed, -1, 1),
+        spread: clamp(audioLv.spread + midiLv.spread, 0, 1),
+        hueDeg
+      };
+    }
+
+    // ---------- bursts ----------
+    function spawnBurst(intensity = 1) {
+      if (bursts.length > 40) return;
+      const burst = { progress: 0, intensity };
       bursts.push(burst);
       anime({
         targets: burst,
-        radius: 420,
-        opacity: 0,
-        duration: 700,
+        progress: 1,
+        duration: styleParams().burstMs,
         easing: 'easeOutCubic',
         complete: () => {
           const idx = bursts.indexOf(burst);
@@ -179,132 +284,369 @@
       });
     }
 
-    // --- Rendering ---
-    let rotation = 0;
-    const PARTICLE_COUNT = 48;
+    // ===================================================================================
+    // Style renderers. Each draws one frame from the drivers d (size/speed/spread/hueDeg),
+    // the style's parameters p, and the active bursts.
+    // ===================================================================================
 
-    function render() {
-      const w = canvas.width, h = canvas.height;
-      const cx = w / 2, cy = h / 2;
+    // ORBIT: glowing core orb, ring of particles, circular shockwaves
+    function renderOrbit(w, h, d, p, unit) {
+      const cx = w / 2, cy = h / 2, hue = d.hueDeg;
 
-      // Fade-trail clear for a glowing, continuous-motion look
-      ctx.fillStyle = 'rgba(5, 5, 8, 0.22)';
-      ctx.fillRect(0, 0, w, h);
-
-      const hue = (levels.saxkeys * 280) % 360; // SaxKeys drives color hue
-      const scaleUnit = Math.min(w, h);
-
-      // Core orb -- size & glow driven by Bass
-      const coreRadius = scaleUnit * (0.05 + levels.bass * 0.09);
-      const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius * 3);
-      coreGrad.addColorStop(0, `hsla(${hue}, 90%, 70%, ${0.55 + levels.bass * 0.45})`);
-      coreGrad.addColorStop(1, 'hsla(0, 0%, 0%, 0)');
-      ctx.fillStyle = coreGrad;
+      const coreR = unit * (p.coreRadius + d.size * p.coreGain);
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR * 3);
+      grad.addColorStop(0, hsla(hue, p.saturation, p.lightness + 5, 0.55 + d.size * 0.45));
+      grad.addColorStop(1, 'hsla(0, 0%, 0%, 0)');
+      ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.arc(cx, cy, coreRadius * 3, 0, Math.PI * 2);
+      ctx.arc(cx, cy, coreR * 3, 0, TAU);
       ctx.fill();
 
-      ctx.fillStyle = `hsl(${hue}, 95%, ${78 + levels.bass * 15}%)`;
+      ctx.fillStyle = hsla(hue, p.saturation + 5, Math.min(95, p.lightness + 13 + d.size * 15), 1);
       ctx.beginPath();
-      ctx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
+      ctx.arc(cx, cy, coreR, 0, TAU);
       ctx.fill();
 
-      // Orbiting particle ring -- rotation speed driven by Guitar
-      rotation += 0.003 + levels.guitar * 0.05;
-      const orbitRadius = scaleUnit * 0.22;
-      for (let i = 0; i < PARTICLE_COUNT; i++) {
-        const angle = rotation + (i / PARTICLE_COUNT) * Math.PI * 2;
-        const wobble = Math.sin(angle * 3 + rotation * 2) * scaleUnit * 0.015 * (0.3 + levels.guitar);
-        const r = orbitRadius + wobble;
-        const px = cx + Math.cos(angle) * r;
-        const py = cy + Math.sin(angle) * r;
-        const particleHue = (hue + (i / PARTICLE_COUNT) * 60) % 360;
-        const size = scaleUnit * (0.004 + levels.guitar * 0.006);
-
+      phase += p.baseSpeed + d.speed * p.speedGain;
+      const orbitR = unit * (p.ringRadius + d.spread * p.ringSpreadGain);
+      for (let i = 0; i < p.particleCount; i++) {
+        const angle = phase + (i / p.particleCount) * TAU;
+        const wobble = Math.sin(angle * 3 + phase * 2) * unit * p.wobble * (0.3 + Math.max(0, d.speed) + d.spread * 2);
+        const r = orbitR + wobble;
+        const particleHue = hue + (i / p.particleCount) * 60;
+        const size = unit * (p.particleSize + Math.max(0, d.speed) * p.particleSizeGain);
         ctx.beginPath();
-        ctx.fillStyle = `hsla(${particleHue}, 90%, 65%, 0.85)`;
-        ctx.shadowColor = `hsla(${particleHue}, 90%, 65%, 0.9)`;
-        ctx.shadowBlur = 12;
-        ctx.arc(px, py, size, 0, Math.PI * 2);
+        ctx.fillStyle = hsla(particleHue, p.saturation, p.lightness, 0.85);
+        ctx.shadowColor = hsla(particleHue, p.saturation, p.lightness, 0.9);
+        ctx.shadowBlur = p.glow;
+        ctx.arc(cx + Math.cos(angle) * r, cy + Math.sin(angle) * r, size, 0, TAU);
         ctx.fill();
       }
       ctx.shadowBlur = 0;
 
-      // Drum shockwave bursts
-      for (const burst of bursts) {
+      ctx.lineWidth = p.burstLineWidth * devicePixelRatio;
+      for (const b of bursts) {
         ctx.beginPath();
-        ctx.strokeStyle = `hsla(${hue}, 100%, 85%, ${burst.opacity})`;
-        ctx.lineWidth = 3;
-        ctx.arc(cx, cy, burst.radius * (w / 900), 0, Math.PI * 2);
+        ctx.strokeStyle = hsla(hue, 100, 85, 0.9 * b.intensity * (1 - b.progress));
+        ctx.arc(cx, cy, unit * p.burstRadius * b.progress, 0, TAU);
         ctx.stroke();
       }
+    }
 
+    // CRYSTAL: nested counter-rotating polygons, polygon shockwaves
+    function polygon(cx, cy, r, sides, rot) {
+      ctx.beginPath();
+      for (let i = 0; i <= sides; i++) {
+        const a = rot + (i / sides) * TAU;
+        const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    }
+
+    function renderCrystal(w, h, d, p, unit) {
+      const cx = w / 2, cy = h / 2;
+      const maxR = unit * (p.baseRadius + p.sizeGain * d.size);
+
+      phase += p.baseSpeed + d.speed * p.speedGain;
+      ctx.lineWidth = p.lineWidth * devicePixelRatio;
+      for (let i = 0; i < p.layers; i++) {
+        const f = (i + 1) / p.layers;
+        const hue = d.hueDeg + i * p.hueStep;
+        const rot = phase * (i % 2 ? -1 : 1) * (1 + i * 0.12) + d.spread * p.spreadTwist * i;
+        polygon(cx, cy, maxR * f, p.sides, rot);
+        ctx.shadowColor = hsla(hue, p.saturation, p.lightness, 0.9);
+        ctx.shadowBlur = p.glow;
+        ctx.fillStyle = hsla(hue, p.saturation, p.lightness, p.fillAlpha);
+        ctx.fill();
+        ctx.strokeStyle = hsla(hue, p.saturation, p.lightness, 0.35 + 0.5 * f);
+        ctx.stroke();
+      }
+      ctx.shadowBlur = 0;
+
+      ctx.lineWidth = p.burstLineWidth * devicePixelRatio;
+      for (const b of bursts) {
+        polygon(cx, cy, unit * p.burstRadius * b.progress, p.sides, phase);
+        ctx.strokeStyle = hsla(d.hueDeg, 100, 85, b.intensity * (1 - b.progress));
+        ctx.stroke();
+      }
+    }
+
+    // WAVES: flowing horizontal lines, ripples that travel out from the centre
+    function renderWaves(w, h, d, p) {
+      const cy = h / 2;
+      const hs = h * cfg.view.scale; // wave heights and spacing follow the overall scale
+      const amp = hs * (p.baseAmplitude + p.amplitudeGain * d.size);
+      const spacing = hs * (p.baseSpacing + p.spreadGain * d.spread);
+      const step = Math.max(4, Math.round(6 * devicePixelRatio));
+      const sigma = p.burstWidth;
+
+      phase += p.baseSpeed + d.speed * p.speedGain;
+      ctx.lineWidth = p.lineWidth * devicePixelRatio;
+      ctx.lineJoin = 'round';
+
+      for (let i = 0; i < p.lines; i++) {
+        const baseY = cy + (i - (p.lines - 1) / 2) * spacing;
+        const hue = d.hueDeg + i * p.hueStep;
+        ctx.beginPath();
+        for (let x = 0; x <= w; x += step) {
+          const nx = x / w;
+          const envelope = 0.6 + 0.4 * Math.sin(nx * Math.PI); // taper towards the edges
+          let y = baseY + Math.sin(nx * TAU * p.frequency + phase + i * 0.6) * amp * envelope;
+          for (const b of bursts) {
+            const dist = Math.abs(nx - 0.5);
+            const front = b.progress * 0.5;
+            const bump = Math.exp(-((dist - front) ** 2) / (2 * sigma * sigma));
+            y += bump * b.intensity * (1 - b.progress) * hs * p.burstAmplitude * (i % 2 ? -1 : 1);
+          }
+          if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = hsla(hue, p.saturation, p.lightness, 0.85);
+        ctx.shadowColor = hsla(hue, p.saturation, p.lightness, 0.9);
+        ctx.shadowBlur = p.glow;
+        ctx.stroke();
+      }
+      ctx.shadowBlur = 0;
+    }
+
+    const RENDERERS = { orbit: renderOrbit, crystal: renderCrystal, waves: renderWaves };
+
+    function render() {
+      const w = canvas.width, h = canvas.height;
+      const p = styleParams();
+      const [r, g, b] = hexToRgb(p.background);
+      if (needsClear) {
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+        ctx.fillRect(0, 0, w, h);
+        needsClear = false;
+      }
+      // Fade-trail clear for a glowing, continuous-motion look
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${p.trail})`;
+      ctx.fillRect(0, 0, w, h);
+      const d = currentDrivers(p);
+      const fit = fitOverride || cfg.view.fit;
+      const scale = cfg.view.scale;
+      if (fit === 'stretch') {
+        // Draw in a square and stretch it over the whole screen
+        const m = Math.min(w, h);
+        ctx.save();
+        ctx.translate(w / 2, h / 2);
+        ctx.scale(w / m, h / m);
+        ctx.translate(-m / 2, -m / 2);
+        RENDERERS[activeStyle](m, m, d, p, m * scale);
+        ctx.restore();
+      } else {
+        const unit = (fit === 'cover' ? Math.max(w, h) : Math.min(w, h)) * scale;
+        RENDERERS[activeStyle](w, h, d, p, unit);
+      }
       requestAnimationFrame(render);
     }
-    requestAnimationFrame(render);
 
-    // --- Meters footer (channels 1-4 only) ---
-    let built = false;
-    function buildMeters(channels) {
-      channels.forEach(ch => {
-        const n = ch.channel;
-        metersContainer.innerHTML += `
-          <div class="channel">
-            <div class="bar-bg">
-              <div class="bar-fill" id="fill-${n}"></div>
-            </div>
-            <div class="ch-name">${CHANNEL_LABELS[n]}</div>
-            <div class="db-label" id="label-${n}">-60.0 dB</div>
-          </div>
-        `;
+    // ---------- config -> UI ----------
+    function setStyle(name) {
+      if (!RENDERERS[name]) {
+        console.warn(`Unknown style "${name}"; using "orbit". Available: ${Object.keys(RENDERERS).join(', ')}`);
+        name = 'orbit';
+      }
+      activeStyle = name;
+      styleSelect.value = name;
+      bursts.length = 0;
+      needsClear = true;
+    }
+
+    function addLegendRow(color, label, text) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.style.background = color;
+      const b = document.createElement('b');
+      b.textContent = label;
+      row.append(dot, b, ` → ${text}`);
+      legendEl.appendChild(row);
+    }
+
+    function buildLegend() {
+      legendEl.innerHTML = '';
+      cfg.channels.forEach(e => addLegendRow(e.color || '#999', e.label || `Ch ${e.channel}`, DRIVER_TEXT[e.drives] || e.drives));
+      const m = cfg.midiMap;
+      if (m.noteBurst) addLegendRow('#c77dff', 'MIDI note', DRIVER_TEXT.burst + ' (velocity)');
+      if (m.notePitchDrives) addLegendRow('#c77dff', 'MIDI note pitch', DRIVER_TEXT[m.notePitchDrives] || m.notePitchDrives);
+      (m.cc || []).forEach(c => addLegendRow('#ff9ecf', c.label || `CC ${c.controller}`, DRIVER_TEXT[c.drives] || c.drives));
+      if (m.pitchBendDrives) addLegendRow('#7df9ff', 'Pitch bend', DRIVER_TEXT[m.pitchBendDrives] || m.pitchBendDrives);
+    }
+
+    function buildMeters() {
+      metersContainer.innerHTML = '';
+      cfg.channels.forEach(e => {
+        const n = e.channel;
+        const wrap = document.createElement('div');
+        wrap.className = 'channel';
+        wrap.innerHTML = `
+          <div class="bar-bg"><div class="bar-fill" id="fill-${n}"></div></div>
+          <div class="ch-name"></div>
+          <div class="db-label" id="label-${n}">-60.0 dB</div>`;
+        wrap.querySelector('.ch-name').textContent = e.label || `Ch ${n}`;
+        metersContainer.appendChild(wrap);
       });
     }
 
-    function updateMeter(ch) {
-      const n = ch.channel;
-      const fill = document.getElementById(`fill-${n}`);
-      const label = document.getElementById(`label-${n}`);
+    function applyConfig(fromServer) {
+      cfg = deepMerge(DEFAULTS, fromServer || {});
+      Object.keys(burstActive).forEach(k => delete burstActive[k]);
+      buildLegend();
+      buildMeters();
+      setStyle(styleOverride || cfg.style);
+      fitSelect.value = fitOverride || cfg.view.fit;
+    }
+
+    function buildStyleSelect() {
+      Object.keys(RENDERERS).forEach(name => {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name.charAt(0).toUpperCase() + name.slice(1);
+        styleSelect.appendChild(opt);
+      });
+      styleSelect.addEventListener('change', () => {
+        styleOverride = styleSelect.value;
+        setStyle(styleOverride);
+      });
+    }
+
+    // ---------- incoming data ----------
+    function updateMeter(entry, ch) {
+      const fill = document.getElementById(`fill-${entry.channel}`);
+      const label = document.getElementById(`label-${entry.channel}`);
+      if (!fill || !label) return;
       fill.style.height = `${dbToLevel(ch.rmsDb) * 100}%`;
       label.textContent = `${ch.rmsDb.toFixed(1)} dB`;
     }
 
-    ws.onopen = () => statusEl.textContent = 'Connected';
-    ws.onclose = () => statusEl.textContent = 'Disconnected';
-
-    ws.onmessage = (event) => {
-      const { channels } = JSON.parse(event.data);
-      const used = channels.filter(ch => VISUAL_CHANNELS.includes(ch.channel));
-
-      if (!built) {
-        buildMeters(used);
-        built = true;
-      }
-
+    function handleLevels(channels) {
       const byChannel = {};
-      used.forEach(ch => { byChannel[ch.channel] = ch; updateMeter(ch); });
+      channels.forEach(ch => { byChannel[ch.channel] = ch; });
 
-      smoothTo({
-        drums: dbToLevel(byChannel[1].rmsDb),
-        bass: dbToLevel(byChannel[2].rmsDb),
-        guitar: dbToLevel(byChannel[3].rmsDb),
-        saxkeys: dbToLevel(byChannel[4].rmsDb)
+      const target = { size: 0, speed: 0, hue: 0, spread: 0 };
+      cfg.channels.forEach(entry => {
+        const ch = byChannel[entry.channel];
+        if (!ch) return;
+        updateMeter(entry, ch);
+
+        if (entry.drives === 'burst') {
+          // Edge-triggered: fire the moment the channel crosses above the noise floor
+          const active = dbToLevel(ch.peakDb) > cfg.levels.burstThreshold;
+          if (active && !burstActive[entry.channel]) spawnBurst();
+          burstActive[entry.channel] = active;
+        } else if (entry.drives in target) {
+          target[entry.drives] = Math.max(target[entry.drives], dbToLevel(ch.rmsDb));
+        }
       });
 
-      // Edge-triggered shockwave the moment Drums crosses above the noise floor
-      const drumPeak = dbToLevel(byChannel[1].peakDb);
-      const drumActive = drumPeak > 0.08;
-      if (drumActive && !activeState.drums) {
-        spawnBurst();
-      }
-      activeState.drums = drumActive;
-    };
+      anime({ targets: audioLv, ...target, duration: cfg.levels.smoothingMs, easing: 'easeOutQuad' });
+    }
 
-    let metersVisible = true;
+    function tweenMidi(driver, value, duration) {
+      if (!(driver in midiLv)) return; // unknown driver, or "burst" which MIDI triggers separately
+      anime({ targets: midiLv, [driver]: value, duration, easing: 'easeOutQuad' });
+    }
+
+    function handleMidi(msg) {
+      const map = cfg.midiMap;
+      switch (msg.event) {
+        case 'noteon':
+          // Velocity (0..1) scales the burst; pitch class (0-11) maps to 0..1 on the chosen driver
+          if (map.noteBurst) spawnBurst(0.4 + msg.velocity * 0.6);
+          if (map.notePitchDrives) tweenMidi(map.notePitchDrives, (msg.note % 12) / 12, 150);
+          break;
+        case 'cc':
+          (map.cc || []).forEach(c => {
+            if (c.controller === msg.controller) tweenMidi(c.drives, msg.value, 80);
+          });
+          break;
+        case 'pitchbend':
+          if (map.pitchBendDrives) tweenMidi(map.pitchBendDrives, msg.value, 60); // -1..1, recentres on release
+          break;
+      }
+    }
+
+    function handleMidiStatus(msg) {
+      midiStatusEl.textContent = msg.inputs.length
+        ? `MIDI: ${msg.inputs.length} input${msg.inputs.length > 1 ? 's' : ''}`
+        : 'MIDI: no devices';
+      midiStatusEl.title = msg.inputs.join('\n');
+    }
+
+    // ---------- connection ----------
+    // Served by the Node server: same host and port as the page. Opened straight from disk
+    // (file://) there is no host to ask, so fall back to the default port.
+    const WS_URL = location.protocol === 'http:' || location.protocol === 'https:'
+      ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
+      : 'ws://localhost:8080';
+
+    function connect() {
+      const ws = new WebSocket(WS_URL);
+      ws.onopen = () => { statusEl.textContent = 'Connected'; };
+      ws.onclose = () => {
+        statusEl.textContent = 'Disconnected - retrying...';
+        midiStatusEl.textContent = 'MIDI: offline';
+        setTimeout(connect, 2000);
+      };
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'config') applyConfig(msg.visualizer);
+        else if (msg.type === 'midi') handleMidi(msg);
+        else if (msg.type === 'midi-status') handleMidiStatus(msg);
+        else if (msg.channels) handleLevels(msg.channels);
+      };
+    }
+
     toggleBtn.addEventListener('click', () => {
-      metersVisible = !metersVisible;
-      metersFooter.classList.toggle('hidden', !metersVisible);
-      toggleBtn.textContent = metersVisible ? 'Hide Meters' : 'Show Meters';
+      const hidden = metersFooter.classList.toggle('hidden');
+      toggleBtn.textContent = hidden ? 'Show Meters' : 'Hide Meters';
     });
+
+    // ---------- screen controls ----------
+    fitSelect.addEventListener('change', () => { fitOverride = fitSelect.value; needsClear = true; });
+
+    // Clean mode hides the header, legend and meters so the visuals use the whole window.
+    // It switches on in fullscreen (F / button / double-click) and can be toggled alone with H.
+    // ?clean in the address starts the page that way, handy for a screen nobody touches.
+    function setClean(on) { document.body.classList.toggle('clean', on); }
+
+    function toggleFullscreen() {
+      if (document.fullscreenElement) {
+        document.exitFullscreen();
+      } else if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => setClean(true));
+      } else {
+        setClean(!document.body.classList.contains('clean')); // e.g. iPhone Safari has no fullscreen API
+      }
+    }
+
+    fullscreenBtn.addEventListener('click', toggleFullscreen);
+    canvas.addEventListener('dblclick', toggleFullscreen);
+    document.addEventListener('fullscreenchange', () => setClean(!!document.fullscreenElement));
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.target.tagName === 'SELECT') return;
+      if (e.key === 'f' || e.key === 'F') toggleFullscreen();
+      else if (e.key === 'h' || e.key === 'H') setClean(!document.body.classList.contains('clean'));
+    });
+
+    // Hide the mouse pointer after a few idle seconds in clean mode
+    let idleTimer = null;
+    document.addEventListener('mousemove', () => {
+      document.body.classList.remove('idle');
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => document.body.classList.add('idle'), 3000);
+    });
+
+    // ---------- start ----------
+    buildStyleSelect();
+    if (urlParams.has('clean')) setClean(true);
+    applyConfig({});   // defaults until the server's config arrives
+    resizeCanvas();
+    requestAnimationFrame(render);
+    connect();
   </script>
 </body>
 </html>
